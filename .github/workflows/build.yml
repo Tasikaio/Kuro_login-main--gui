@@ -1,4 +1,4 @@
-name: Test and Build Windows EXE
+name: Build Windows EXE
 
 on:
   push:
@@ -10,81 +10,152 @@ on:
 permissions:
   contents: write
 
+# 同一分支/PR 来了新提交时，取消上一次还在跑的构建，避免白等旧任务。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
 jobs:
-  test:
-    name: Unit tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
-
   build:
-    name: Build Windows EXE
-    needs: test
+    name: Test and build
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
-      - name: Checkout code
+      - name: "1/6 Checkout code"
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
+      - name: "2/6 Setup Python 3.11"
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
           cache-dependency-path: 'requirements_gui.txt'
 
-      - name: Install dependencies
+      - name: "3/6 Run unit tests"
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements_gui.txt
-          pip install nuitka zstandard
+          Write-Host "[tests] Running token_store tests..."
+          python -m unittest discover -s tests -v
 
-      - name: Build executable with Nuitka
+      - name: "4/6 Install dependencies"
         shell: pwsh
         run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          Write-Host "[deps] Installing GUI dependencies, Nuitka and zstandard (pip cache is enabled)..."
+          python -m pip install --disable-pip-version-check -r requirements_gui.txt nuitka zstandard
+          Write-Host ("[deps] Done in {0:n0}s" -f $sw.Elapsed.TotalSeconds)
+
+      - name: Cache Nuitka compiler downloads
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-${{ runner.os }}-py311-${{ hashFiles('requirements_gui.txt') }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-py311-
+
+      - name: "5/6 Build executable with Nuitka"
+        id: nuitka
+        shell: pwsh
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
               $VERSION = $env:GITHUB_REF_NAME.TrimStart('v')
           } else {
               $VERSION = "1.0.0.$($env:GITHUB_RUN_NUMBER)"
           }
-          Write-Host "Building version: $VERSION"
+          $jobs = [Environment]::ProcessorCount
+          Write-Host "[build] Version: $VERSION"
+          Write-Host "[build] Parallel compiler jobs: $jobs (LTO disabled for faster build)"
+          Write-Host "[build] Starting Nuitka; a heartbeat appears every 20s while it compiles..."
+          Write-Host ""
 
-          python -m nuitka --onefile `
-            --windows-console-mode=disable `
-            --output-dir=build `
-            --output-filename=KuroBBSToken.exe `
-            --enable-plugin=pyqt5 `
-            --windows-icon-from-ico=favicon.ico `
-            --windows-company-name="KuroLogin" `
-            --windows-product-name="KuroBBSToken" `
-            --windows-file-version=$VERSION `
-            --windows-product-version=$VERSION `
-            --jobs=4 `
-            --lto=yes `
-            --remove-output `
-            --assume-yes-for-downloads `
-            --include-module=geetest_captcha.track_detect.slide `
-            --include-module=token_store `
-            --nofollow-import-to=transformers,sentence_transformers,timm,open_clip_torch `
-            --noinclude-qt-translations `
-            --python-flag=no_site,no_warnings `
-            kuro_login_gui.py
+          $log = Join-Path $env:RUNNER_TEMP "nuitka-build.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "nuitka-build.err.log"
+          $nuitkaArgs = @(
+              "-u", "-m", "nuitka", "--onefile",
+              "--windows-console-mode=disable",
+              "--output-dir=build",
+              "--output-filename=KuroBBSToken.exe",
+              "--enable-plugin=pyqt5",
+              "--windows-icon-from-ico=favicon.ico",
+              "--windows-company-name=KuroLogin",
+              "--windows-product-name=KuroBBSToken",
+              "--windows-file-version=$VERSION",
+              "--windows-product-version=$VERSION",
+              "--jobs=$jobs",
+              "--assume-yes-for-downloads",
+              "--include-module=geetest_captcha.track_detect.slide",
+              "--include-module=token_store",
+              "--nofollow-import-to=transformers,sentence_transformers,timm,open_clip_torch",
+              "--noinclude-qt-translations",
+              "--python-flag=no_site,no_warnings",
+              "kuro_login_gui.py"
+          )
+          $proc = Start-Process -FilePath "python" -ArgumentList $nuitkaArgs -PassThru -NoNewWindow `
+              -RedirectStandardOutput $log -RedirectStandardError $errLog
 
-          if (-not (Test-Path "build/KuroBBSToken.exe")) {
-              Write-Error "Failed to build executable: build/KuroBBSToken.exe not found."
-              exit 1
+          $lastLine = ""
+          $lastBeat = Get-Date
+          while (-not $proc.HasExited) {
+              Start-Sleep -Seconds 5
+              if (Test-Path $log) {
+                  $tail = Get-Content $log -Tail 1 -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($tail -and $tail -ne $lastLine) {
+                      Write-Host ("[{0:hh\:mm\:ss}] {1}" -f $sw.Elapsed, $tail)
+                      $lastLine = $tail
+                      $lastBeat = Get-Date
+                  }
+              }
+              if (((Get-Date) - $lastBeat).TotalSeconds -ge 20) {
+                  Write-Host ("[{0:hh\:mm\:ss}] still compiling... (Nuitka pid {1})" -f $sw.Elapsed, $proc.Id)
+                  $lastBeat = Get-Date
+              }
           }
+          $proc.WaitForExit()
+          Write-Host "[build] Nuitka process exited with code $($proc.ExitCode)"
+          Write-Host "----- last 40 lines of Nuitka output -----"
+          Get-Content $log -Tail 40 -ErrorAction SilentlyContinue
+          if ((Test-Path $errLog) -and (Get-Item $errLog).Length -gt 0) {
+              Write-Host "----- last 40 lines of Nuitka stderr -----"
+              Get-Content $errLog -Tail 40
+          }
+          if ($proc.ExitCode -ne 0) {
+              throw "Nuitka failed with exit code $($proc.ExitCode)"
+          }
+
+          $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+          Write-Host ""
+          Write-Host "[build] Finished in ${seconds}s"
+          "version=$VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "elapsed=$seconds" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: "6/6 Verify, upload artifact and summarize"
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.nuitka.outputs.version }}
+          BUILD_SECONDS: ${{ steps.nuitka.outputs.elapsed }}
+        run: |
+          $exe = Get-Item "build/KuroBBSToken.exe" -ErrorAction SilentlyContinue
+          if (-not $exe) { throw "build/KuroBBSToken.exe not found" }
+          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          $sizeMB = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "[done] $($exe.FullName) | $sizeMB MB | Nuitka ${BUILD_SECONDS}s"
+          Write-Host "[done] SHA256: $sha"
+
+          @"
+          ### KuroBBSToken build summary
+
+          | Item | Value |
+          | ---- | ----- |
+          | Version | $env:VERSION |
+          | Nuitka build time | $env:BUILD_SECONDS s |
+          | EXE size | $sizeMB MB |
+          | SHA256 | ``$sha`` |
+
+          Artifact name: ``KuroBBSToken-windows-x64``
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload executable artifact
         uses: actions/upload-artifact@v4

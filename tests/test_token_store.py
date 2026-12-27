@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from token_store import (  # noqa: E402
     build_login_meta,
+    get_program_dir,
     get_token_dir,
     save_login_data,
 )
@@ -105,6 +106,27 @@ class SaveLoginDataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict("os.environ", {"KURO_TOKEN_DIR": tmp}):
                 self.assertEqual(get_token_dir(), Path(tmp))
+
+    def test_token_dir_is_none_when_environment_variable_is_not_set(self):
+        with patch.dict("os.environ", {"KURO_TOKEN_DIR": ""}):
+            self.assertIsNone(get_token_dir())
+
+    def test_auto_save_without_configured_dir_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict("os.environ", {"KURO_TOKEN_DIR": ""}):
+                with self.assertRaisesRegex(ValueError, "KURO_TOKEN_DIR"):
+                    save_login_data(
+                        {"token": "fake-token", "userId": "10069826"},
+                        output_dir=None,
+                    )
+                # 没有配置目录时，也不能偷偷写到当前目录。
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                self.assertIsNone(get_token_dir())
+
+    def test_program_dir_in_source_mode_is_project_directory(self):
+        self.assertEqual(
+            get_program_dir(), Path(__file__).resolve().parents[1]
+        )
 
 
 if __name__ == "__main__":

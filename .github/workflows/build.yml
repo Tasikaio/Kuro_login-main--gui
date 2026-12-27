@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: CI/CD - Windows EXE
 
 on:
   push:
@@ -10,60 +10,69 @@ on:
       nuitka_jobs:
         description: 'Nuitka parallel C compiler jobs'
         required: false
-        default: '8'
+        default: '16'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  # runner 通常是 4 核；编译单个 C 文件时 I/O 占比不低，适度超额订阅更快。
-  NUITKA_JOBS: ${{ github.event.inputs.nuitka_jobs || '8' }}
+  PYTHON_VERSION: '3.11'
+  # 本地和 CI 默认都用 16 个并行 C 编译任务；手动触发时可以覆盖。
+  NUITKA_JOBS: ${{ github.event.inputs.nuitka_jobs || '16' }}
 
-# 同一分支/PR 来了新提交时，取消上一次还在跑的构建，避免白等旧任务。
+# 同一分支/PR 来了新提交时取消旧构建；标签发布不取消，避免发布到一半被打断。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
   build:
-    name: Test and build
+    name: Build Windows EXE (Nuitka)
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      - name: "1/6 Checkout code"
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: "2/6 Setup Python 3.11"
+      - name: Setup Python 3.11 with pip cache
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
           cache-dependency-path: 'requirements_gui.txt'
 
-      - name: "3/6 Run unit tests"
+      - name: Install dependencies
         shell: pwsh
         run: |
-          Write-Host "[tests] Running token_store tests..."
-          python -m unittest discover -s tests -v
-
-      - name: "4/6 Install dependencies"
-        shell: pwsh
-        run: |
-          $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          Write-Host "[deps] Installing GUI dependencies, Nuitka and zstandard (pip cache is enabled)..."
+          Write-Host "[deps] Installing GUI dependencies, Nuitka and zstandard..."
           python -m pip install --disable-pip-version-check -r requirements_gui.txt nuitka zstandard
-          Write-Host ("[deps] Done in {0:n0}s" -f $sw.Elapsed.TotalSeconds)
 
-      - name: Cache Nuitka downloads
+      - name: Restore Nuitka download cache
         uses: actions/cache@v4
         with:
           path: ~\AppData\Local\Nuitka\Nuitka\Cache
-          key: nuitka-${{ runner.os }}-py311-${{ hashFiles('requirements_gui.txt') }}
+          key: nuitka-win-py311-v1-${{ hashFiles('requirements_gui.txt') }}
           restore-keys: |
-            nuitka-${{ runner.os }}-py311-
+            nuitka-win-py311-v1-
 
-      - name: "5/6 Build executable with Nuitka"
-        id: nuitka
+      - name: Build executable with Nuitka
+        id: build
         shell: pwsh
         env:
           PYTHONUNBUFFERED: '1'
@@ -76,78 +85,46 @@ jobs:
           }
           $jobs = [int]$env:NUITKA_JOBS
           Write-Host "[build] Version: $VERSION"
-          Write-Host "[build] Nuitka parallel C compiler jobs: $jobs (LTO disabled to avoid slow/memory-heavy linking)"
-          Write-Host "[build] Starting Nuitka $($sw.Elapsed.ToString('mm\:ss')); heartbeat every 20s..."
+          Write-Host "[build] Parallel C compiler jobs: $jobs"
+          Write-Host "[build] LTO: disabled. SCons progress is streamed below..."
 
-          $log = Join-Path $env:RUNNER_TEMP "nuitka-build.log"
-          $errLog = Join-Path $env:RUNNER_TEMP "nuitka-build.err.log"
-          $nuitkaArgs = @(
-              "-u", "-m", "nuitka", "--onefile",
-              "--windows-console-mode=disable",
-              "--output-dir=build",
-              "--output-filename=KuroBBSToken.exe",
-              "--enable-plugin=pyqt5",
-              "--windows-icon-from-ico=favicon.ico",
-              "--windows-company-name=KuroLogin",
-              "--windows-product-name=KuroBBSToken",
-              "--windows-file-version=$VERSION",
-              "--windows-product-version=$VERSION",
-              "--jobs=$jobs",
-              "--lto=no",
-              "--show-scons",
-              "--assume-yes-for-downloads",
-              "--include-module=geetest_captcha.track_detect.slide",
-              "--include-module=token_store",
-              "--nofollow-import-to=transformers,sentence_transformers,timm,open_clip_torch",
-              "--noinclude-qt-translations",
-              "--python-flag=no_site,no_warnings",
-              "kuro_login_gui.py"
-          )
-          $proc = Start-Process -FilePath "python" -ArgumentList $nuitkaArgs -PassThru -NoNewWindow `
-              -RedirectStandardOutput $log -RedirectStandardError $errLog
-
-          $lastLine = ""
-          $lastBeat = Get-Date
-          while (-not $proc.HasExited) {
-              Start-Sleep -Seconds 5
-              if (Test-Path $log) {
-                  $tail = Get-Content $log -Tail 1 -ErrorAction SilentlyContinue | Select-Object -First 1
-                  if ($tail -and $tail -ne $lastLine) {
-                      Write-Host ("[{0:hh\:mm\:ss}] {1}" -f $sw.Elapsed, $tail)
-                      $lastLine = $tail
-                      $lastBeat = Get-Date
-                  }
-              }
-              if (((Get-Date) - $lastBeat).TotalSeconds -ge 20) {
-                  Write-Host ("[{0:hh\:mm\:ss}] still compiling... (Nuitka pid {1})" -f $sw.Elapsed, $proc.Id)
-                  $lastBeat = Get-Date
-              }
-          }
-          $proc.WaitForExit()
-          Write-Host "[build] Nuitka process exited with code $($proc.ExitCode)"
-          Write-Host "----- last 40 lines of Nuitka stdout -----"
-          Get-Content $log -Tail 40 -ErrorAction SilentlyContinue
-          if ((Test-Path $errLog) -and (Get-Item $errLog).Length -gt 0) {
-              Write-Host "----- last 40 lines of Nuitka stderr -----"
-              Get-Content $errLog -Tail 40
-          }
-          if ($proc.ExitCode -ne 0) {
-              throw "Nuitka failed with exit code $($proc.ExitCode)"
+          # 直接用 python -u 运行，让 Nuitka/SCons 的进度实时出现在 Actions 日志中。
+          python -u -m nuitka --onefile `
+            --windows-console-mode=disable `
+            --output-dir=build `
+            --output-filename=KuroBBSToken.exe `
+            --enable-plugin=pyqt5 `
+            --windows-icon-from-ico=favicon.ico `
+            --windows-company-name=KuroLogin `
+            --windows-product-name=KuroBBSToken `
+            --windows-file-version=$VERSION `
+            --windows-product-version=$VERSION `
+            --jobs=$jobs `
+            --lto=no `
+            --show-scons `
+            --assume-yes-for-downloads `
+            --include-module=geetest_captcha.track_detect.slide `
+            --include-module=token_store `
+            --nofollow-import-to=transformers,sentence_transformers,timm,open_clip_torch `
+            --noinclude-qt-translations `
+            --python-flag=no_site,no_warnings `
+            kuro_login_gui.py
+          if ($LASTEXITCODE -ne 0) {
+              throw "Nuitka failed with exit code $LASTEXITCODE"
           }
 
           $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-          Write-Host ""
           Write-Host "[build] Finished in ${seconds}s"
           "version=$VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "elapsed=$seconds" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "jobs=$jobs" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: "6/6 Verify, upload artifact and summarize"
+      - name: Verify executable and write summary
         shell: pwsh
         env:
-          VERSION: ${{ steps.nuitka.outputs.version }}
-          BUILD_SECONDS: ${{ steps.nuitka.outputs.elapsed }}
-          BUILD_JOBS: ${{ steps.nuitka.outputs.jobs }}
+          VERSION: ${{ steps.build.outputs.version }}
+          BUILD_SECONDS: ${{ steps.build.outputs.elapsed }}
+          BUILD_JOBS: ${{ steps.build.outputs.jobs }}
         run: |
           $exe = Get-Item "build/KuroBBSToken.exe" -ErrorAction SilentlyContinue
           if (-not $exe) { throw "build/KuroBBSToken.exe not found" }
@@ -156,20 +133,18 @@ jobs:
           Write-Host "[done] $($exe.FullName) | $sizeMB MB | Nuitka ${BUILD_SECONDS}s"
           Write-Host "[done] SHA256: $sha"
 
-          @"
-          ### KuroBBSToken build summary
-
-          | Item | Value |
-          | ---- | ----- |
-          | Version | $env:VERSION |
-          | Nuitka build time | $env:BUILD_SECONDS s |
-          | Nuitka parallel jobs | $env:BUILD_JOBS |
-          | LTO | disabled |
-          | EXE size | $sizeMB MB |
-          | SHA256 | ``$sha`` |
-
-          Artifact name: ``KuroBBSToken-windows-x64``
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          @(
+            "### KuroBBSToken build summary"
+            ""
+            "| Item | Value |"
+            "| ---- | ----- |"
+            "| Version | $env:VERSION |"
+            "| Nuitka build time | $env:BUILD_SECONDS s |"
+            "| Parallel jobs | $env:BUILD_JOBS |"
+            "| LTO | disabled |"
+            "| EXE size | $sizeMB MB |"
+            "| SHA256 | $sha |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload executable artifact
         uses: actions/upload-artifact@v4
@@ -179,8 +154,27 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built executable
+        uses: actions/download-artifact@v4
+        with:
+          name: KuroBBSToken-windows-x64
+          path: release
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd release
+          sha256sum KuroBBSToken.exe > KuroBBSToken.exe.sha256
+          cat KuroBBSToken.exe.sha256
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: "KuroBBSToken ${{ github.ref_name }}"
@@ -188,4 +182,6 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-          files: build/KuroBBSToken.exe
+          files: |
+            release/KuroBBSToken.exe
+            release/KuroBBSToken.exe.sha256

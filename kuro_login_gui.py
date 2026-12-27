@@ -34,7 +34,12 @@ from PyQt5.QtGui import QFont, QClipboard
 import requests
 
 from geetest_captcha.geetest import GeeTest
-from token_store import build_login_meta, save_login_data
+from token_store import (
+    build_login_meta,
+    get_program_dir,
+    get_token_dir,
+    save_login_data,
+)
 from utils.randomUtils import random_string
 
 
@@ -349,10 +354,15 @@ class KuroLoginGUI(QMainWindow):
         self.copy_token_btn.setEnabled(False)  # Disabled until login success
         action_layout.addWidget(self.copy_token_btn)
         
-        self.save_json_btn = QPushButton("保存为JSON")
-        self.save_json_btn.clicked.connect(self.save_as_json)
-        self.save_json_btn.setEnabled(False)  # Disabled until login success
-        action_layout.addWidget(self.save_json_btn)
+        self.save_current_btn = QPushButton("保存到当前目录")
+        self.save_current_btn.clicked.connect(self.save_to_current_dir)
+        self.save_current_btn.setEnabled(False)  # Disabled until login success
+        action_layout.addWidget(self.save_current_btn)
+
+        self.save_as_btn = QPushButton("另存为…")
+        self.save_as_btn.clicked.connect(self.save_as_json)
+        self.save_as_btn.setEnabled(False)  # Disabled until login success
+        action_layout.addWidget(self.save_as_btn)
         
         result_layout.addLayout(action_layout)
         
@@ -425,27 +435,43 @@ class KuroLoginGUI(QMainWindow):
         # Enable action buttons first: even if auto-save fails, the user can
         # still copy the token or save the JSON manually.
         self.copy_token_btn.setEnabled(True)
-        self.save_json_btn.setEnabled(True)
+        self.save_current_btn.setEnabled(True)
+        self.save_as_btn.setEnabled(True)
 
-        try:
-            saved_path = save_login_data(login_data)
-            logger.info("Login data saved to: %s", saved_path)
-            self.status_label.setText(f"登录成功，已保存到 {saved_path}")
-            QMessageBox.information(
-                self, "成功", f"登录成功！\n已自动保存到：\n{saved_path}"
-            )
-        except Exception as e:
-            logger.error("自动保存登录数据失败: %s", e)
+        sync_dir = get_token_dir()
+        if sync_dir is None:
+            logger.info("KURO_TOKEN_DIR is not set; automatic sync skipped")
             self.status_label.setText(
-                f"登录成功，但自动保存失败：{e}。可点击“保存为JSON”手动保存"
+                "登录成功！未配置自动同步目录，可点击“保存到当前目录”"
             )
-            QMessageBox.warning(
+            QMessageBox.information(
                 self,
-                "自动保存失败",
-                "登录成功，但自动保存失败：\n"
-                f"{e}\n\n请检查坚果云同步目录是否可写，"
-                "或点击“保存为JSON”手动保存。",
+                "成功",
+                "登录成功！\n"
+                "未配置自动同步目录（KURO_TOKEN_DIR）。\n"
+                "可点击“保存到当前目录”，或“另存为…”手动保存。",
             )
+        else:
+            try:
+                saved_path = save_login_data(login_data, output_dir=sync_dir)
+                logger.info("Login data saved to: %s", saved_path)
+                self.status_label.setText(f"登录成功，已保存到 {saved_path}")
+                QMessageBox.information(
+                    self, "成功", f"登录成功！\n已自动保存到：\n{saved_path}"
+                )
+            except Exception as e:
+                logger.error("自动保存登录数据失败: %s", e)
+                self.status_label.setText(
+                    f"登录成功，但自动保存失败：{e}。"
+                    "可点击“保存到当前目录”或“另存为…”手动保存"
+                )
+                QMessageBox.warning(
+                    self,
+                    "自动保存失败",
+                    "登录成功，但自动保存失败：\n"
+                    f"{e}\n\n请检查 KURO_TOKEN_DIR 是否可写，"
+                    "或点击“保存到当前目录”/“另存为…”手动保存。",
+                )
 
         # Reset UI (but keep action buttons enabled)
         self.send_sms_btn.setEnabled(True)
@@ -471,10 +497,12 @@ class KuroLoginGUI(QMainWindow):
         # Keep action buttons enabled if we have login data
         if hasattr(self, 'current_login_data') and self.current_login_data:
             self.copy_token_btn.setEnabled(True)
-            self.save_json_btn.setEnabled(True)
+            self.save_current_btn.setEnabled(True)
+            self.save_as_btn.setEnabled(True)
         else:
             self.copy_token_btn.setEnabled(False)
-            self.save_json_btn.setEnabled(False)
+            self.save_current_btn.setEnabled(False)
+            self.save_as_btn.setEnabled(False)
         
     def clear_all(self):
         self.phone_input.clear()
@@ -500,14 +528,32 @@ class KuroLoginGUI(QMainWindow):
         else:
             QMessageBox.warning(self, "警告", "没有可用的登录数据")
 
+    def save_to_current_dir(self):
+        """Fallback: write <userId>.json next to the EXE (or project in source mode)."""
+        if hasattr(self, 'current_login_data') and self.current_login_data:
+            try:
+                saved_path = save_login_data(
+                    self.current_login_data, output_dir=get_program_dir()
+                )
+                self.status_label.setText(f"已保存到当前目录：{saved_path}")
+                QMessageBox.information(self, "成功", f"已保存到当前目录：\n{saved_path}")
+            except Exception as e:
+                logger.error("保存到当前目录失败: %s", e)
+                QMessageBox.critical(self, "错误", f"保存文件失败: {str(e)}")
+        else:
+            QMessageBox.warning(self, "警告", "没有可用的登录数据")
+
     def save_as_json(self):
         """Save login data as JSON file with user-selected location"""
         if hasattr(self, 'current_login_data') and self.current_login_data:
+            user_id = str(self.current_login_data.get("userId", "")).strip()
+            default_name = f"{user_id}.json" if user_id.isdigit() else "login_data.json"
+            default_path = str(get_program_dir() / default_name)
             # Open file dialog for user to select save location
             file_path, _ = QFileDialog.getSaveFileName(
                 self,
                 "保存登录数据",
-                "login_data.json",
+                default_path,
                 "JSON Files (*.json);;All Files (*)"
             )
             

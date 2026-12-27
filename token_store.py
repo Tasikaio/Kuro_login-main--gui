@@ -1,29 +1,39 @@
 """把登录结果整理并保存成签到云函数可读取的 token 文件。
 
-文件名固定为 ``<userId>.json``，默认写入坚果云同步目录，由坚果云客户端
-负责上传；本模块不直接访问网络。
+文件名固定为 ``<userId>.json``。自动同步目录完全由环境变量
+``KURO_TOKEN_DIR`` 提供，未配置时不自动写文件；本模块不直接访问网络。
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 
-# 本机坚果云同步目录。可用环境变量 KURO_TOKEN_DIR 覆盖（测试也用它）。
-DEFAULT_TOKEN_DIR = Path.home() / "Nutstore" / "1" / "config" / "kuro-tokens"
+def get_token_dir() -> Optional[Path]:
+    """返回自动同步目录；未设置 KURO_TOKEN_DIR 时返回 None。
 
-
-def get_token_dir() -> Path:
-    """返回 token 文件的保存目录。"""
+    不猜、不写死任何某台电脑上的路径。是否自动保存由调用方根据返回值决定。
+    """
     override = os.environ.get("KURO_TOKEN_DIR", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return DEFAULT_TOKEN_DIR
+    if not override:
+        return None
+    return Path(override).expanduser()
+
+
+def get_program_dir() -> Path:
+    """返回“当前目录”按钮的落盘位置。
+
+    打包后是 EXE 所在目录（不受快捷方式工作目录影响）；源码运行时是项目目录。
+    """
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
 
 
 def build_login_meta(
@@ -76,7 +86,14 @@ def save_login_data(
         raise ValueError("登录数据缺少有效的数字 userId")
 
     user_id = str(user_id).strip()
-    target_dir = Path(output_dir) if output_dir is not None else get_token_dir()
+    if output_dir is None:
+        output_dir = get_token_dir()
+    if output_dir is None:
+        raise ValueError(
+            "未配置自动同步目录：请设置环境变量 KURO_TOKEN_DIR，"
+            "或点击“保存到当前目录”"
+        )
+    target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     final_path = target_dir / f"{user_id}.json"
 

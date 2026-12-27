@@ -4,15 +4,22 @@
 
 ## GUI 一键登录与自动同步
 
-运行 `python kuro_login_gui.py`，输入手机号和短信验证码登录成功后，工具会自动把登录数据写入：
+运行 `python kuro_login_gui.py`（或打包后的 EXE），输入手机号和短信验证码登录成功后：
 
-```text
-~/Nutstore/1/config/kuro-tokens/<userId>.json
+- **自动同步目录不是写死的**：只读取环境变量 `KURO_TOKEN_DIR`。配置了就自动把 `<userId>.json` 写到该目录（不存在会自动创建）；没配置就不自动写任何文件，登录照常成功，并提示使用兜底按钮。
+- **保存到当前目录**：兜底按钮，把 `<userId>.json` 写到程序所在目录（打包后是 EXE 所在目录，不受快捷方式工作目录影响）。
+- **另存为…**：弹出文件对话框手动选择保存位置。
+- **复制Token**：保持原样。
+
+例如在本机配置自动同步目录（打开新的终端/重新启动 EXE 后生效）：
+
+```powershell
+setx KURO_TOKEN_DIR "C:\Users\Tasikaio\Nutstore\1\config\kuro-tokens"
 ```
 
-（Windows 下即 `%USERPROFILE%\Nutstore\1\config\kuro-tokens\<userId>.json`；可用环境变量 `KURO_TOKEN_DIR` 覆盖目录。）坚果云客户端会自动同步该文件，云函数签到前通过 WebDAV 读取。导出文件里的 `deviceCode` 与实际发短信、`sdkLogin` 使用的设备号一致。原来的“保存为JSON”按钮仍保留，作为手动备份。
+坚果云客户端会自动同步落盘的文件，云函数签到前通过 WebDAV 读取。导出文件里的 `deviceCode` 与实际发短信、`sdkLogin` 使用的设备号一致；写入采用临时文件 + 原子替换，失败不会破坏已有文件。
 
-修改代码后推送到 `main` 或提交 PR，GitHub Actions 会先运行单元测试，再用 Nuitka 编译 Windows 可执行文件并上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会同时创建 Release。workflow 默认用 8 个并行 C 编译任务（`NUITKA_JOBS`），并关闭了耗时的 LTO。
+修改代码后推送到 `main` 或提交 PR，GitHub Actions 会运行单元测试并用 Nuitka 编译 Windows 可执行文件，上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会由单独的发布任务创建 Release（附 SHA-256 校验文件）。workflow 默认用 16 个并行 C 编译任务（可在手动触发时修改 `nuitka_jobs`），并关闭了耗时的 LTO；构建日志会实时输出 SCons 进度。
 
 ## 验证码类型说明
 

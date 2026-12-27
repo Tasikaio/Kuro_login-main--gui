@@ -12,7 +12,7 @@
 
 （Windows 下即 `%USERPROFILE%\Nutstore\1\config\kuro-tokens\<userId>.json`；可用环境变量 `KURO_TOKEN_DIR` 覆盖目录。）坚果云客户端会自动同步该文件，云函数签到前通过 WebDAV 读取。导出文件里的 `deviceCode` 与实际发短信、`sdkLogin` 使用的设备号一致。原来的“保存为JSON”按钮仍保留，作为手动备份。
 
-修改代码后推送到 `main` 或提交 PR，GitHub Actions 会先运行单元测试，再用 Nuitka 编译 Windows 可执行文件并上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会同时创建 Release。
+修改代码后推送到 `main` 或提交 PR，GitHub Actions 会先运行单元测试，再用 PyInstaller 打包 Windows 可执行文件并上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会同时创建 Release。
 
 ## 验证码类型说明
 

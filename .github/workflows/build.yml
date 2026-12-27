@@ -6,19 +6,12 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-    inputs:
-      nuitka_jobs:
-        description: 'Nuitka parallel C compiler jobs'
-        required: false
-        default: '16'
 
 permissions:
   contents: read
 
 env:
   PYTHON_VERSION: '3.11'
-  # 本地和 CI 默认都用 16 个并行 C 编译任务；手动触发时可以覆盖。
-  NUITKA_JOBS: ${{ github.event.inputs.nuitka_jobs || '16' }}
 
 # 同一分支/PR 来了新提交时取消旧构建；标签发布不取消，避免发布到一半被打断。
 concurrency:
@@ -83,9 +76,10 @@ jobs:
           } else {
               $VERSION = "1.0.0.$($env:GITHUB_RUN_NUMBER)"
           }
-          $jobs = [int]$env:NUITKA_JOBS
+          # 不写死线程数：runner 给了多少逻辑 CPU，就用多少并行 C 编译任务。
+          $jobs = [Environment]::ProcessorCount
           Write-Host "[build] Version: $VERSION"
-          Write-Host "[build] Parallel C compiler jobs: $jobs"
+          Write-Host "[build] Detected logical CPUs: $jobs -> using all of them as Nuitka --jobs"
           Write-Host "[build] LTO: disabled. SCons progress is streamed below..."
 
           # 直接用 python -u 运行，让 Nuitka/SCons 的进度实时出现在 Actions 日志中。

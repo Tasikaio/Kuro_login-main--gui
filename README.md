@@ -19,7 +19,7 @@ setx KURO_TOKEN_DIR "C:\Users\Tasikaio\Nutstore\1\config\kuro-tokens"
 
 坚果云客户端会自动同步落盘的文件，云函数签到前通过 WebDAV 读取。导出文件里的 `deviceCode` 与实际发短信、`sdkLogin` 使用的设备号一致；写入采用临时文件 + 原子替换，失败不会破坏已有文件。
 
-修改代码后推送到 `main` 或提交 PR，GitHub Actions 会运行单元测试并用 Nuitka 编译 Windows 可执行文件，上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会由单独的发布任务创建 Release（附 SHA-256 校验文件）。workflow 默认用 16 个并行 C 编译任务（可在手动触发时修改 `nuitka_jobs`），并关闭了耗时的 LTO；构建日志会实时输出 SCons 进度。
+修改代码后推送到 `main` 或提交 PR，GitHub Actions 会运行单元测试并用 Nuitka 编译 Windows 可执行文件，上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会由单独的发布任务创建 Release（附 SHA-256 校验文件）。workflow 会在运行时读取 runner 的逻辑 CPU 数，`--jobs` 使用全部可用 CPU，不写死线程数；同时关闭了耗时的 LTO，构建日志会实时输出 SCons 进度。
 
 ## 验证码类型说明
 

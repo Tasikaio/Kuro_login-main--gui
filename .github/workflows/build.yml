@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # runner 通常是 4 核；编译单个 C 文件时 I/O 占比不低，适度超额订阅更快。
+  NUITKA_JOBS: '8'
+
 # 同一分支/PR 来了新提交时，取消上一次还在跑的构建，避免白等旧任务。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,7 +23,7 @@ jobs:
   build:
     name: Test and build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: "1/6 Checkout code"
         uses: actions/checkout@v4
@@ -41,12 +45,20 @@ jobs:
         shell: pwsh
         run: |
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          Write-Host "[deps] Installing GUI dependencies and PyInstaller (pip cache is enabled)..."
-          python -m pip install --disable-pip-version-check -r requirements_gui.txt pyinstaller
+          Write-Host "[deps] Installing GUI dependencies, Nuitka and zstandard (pip cache is enabled)..."
+          python -m pip install --disable-pip-version-check -r requirements_gui.txt nuitka zstandard
           Write-Host ("[deps] Done in {0:n0}s" -f $sw.Elapsed.TotalSeconds)
 
-      - name: "5/6 Build executable with PyInstaller"
-        id: pyinstaller
+      - name: Cache Nuitka downloads
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-${{ runner.os }}-py311-${{ hashFiles('requirements_gui.txt') }}
+          restore-keys: |
+            nuitka-${{ runner.os }}-py311-
+
+      - name: "5/6 Build executable with Nuitka"
+        id: nuitka
         shell: pwsh
         env:
           PYTHONUNBUFFERED: '1'
@@ -57,32 +69,64 @@ jobs:
           } else {
               $VERSION = "1.0.0.$($env:GITHUB_RUN_NUMBER)"
           }
+          $jobs = [int]$env:NUITKA_JOBS
           Write-Host "[build] Version: $VERSION"
-          Write-Host "[build] Running PyInstaller; progress lines appear below as they happen..."
+          Write-Host "[build] Nuitka parallel C compiler jobs: $jobs (LTO disabled to avoid slow/memory-heavy linking)"
+          Write-Host "[build] Starting Nuitka $($sw.Elapsed.ToString('mm\:ss')); heartbeat every 20s..."
 
-          # PyInstaller 把 Python 字节码和依赖打成一个包，比 Nuitka 逐文件
-          # 编译 C 代码快很多；带真实的 stdout 进度，不再出现长时间静默。
-          python -u -m PyInstaller --noconfirm --onefile --windowed `
-            --name KuroBBSToken `
-            --icon favicon.ico `
-            --distpath dist `
-            --workpath build/pyinstaller `
-            --specpath build `
-            --hidden-import geetest_captcha.track_detect.slide `
-            --hidden-import token_store `
-            --collect-all ddddocr `
-            --collect-binaries onnxruntime `
-            --collect-data onnxruntime `
-            --exclude-module torch `
-            --exclude-module transformers `
-            --exclude-module sentence_transformers `
-            --exclude-module open_clip `
-            --exclude-module open_clip_torch `
-            --exclude-module timm `
-            --exclude-module tkinter `
-            kuro_login_gui.py
-          if ($LASTEXITCODE -ne 0) {
-              throw "PyInstaller failed with exit code $LASTEXITCODE"
+          $log = Join-Path $env:RUNNER_TEMP "nuitka-build.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "nuitka-build.err.log"
+          $nuitkaArgs = @(
+              "-u", "-m", "nuitka", "--onefile",
+              "--windows-console-mode=disable",
+              "--output-dir=build",
+              "--output-filename=KuroBBSToken.exe",
+              "--enable-plugin=pyqt5",
+              "--windows-icon-from-ico=favicon.ico",
+              "--windows-company-name=KuroLogin",
+              "--windows-product-name=KuroBBSToken",
+              "--windows-file-version=$VERSION",
+              "--windows-product-version=$VERSION",
+              "--jobs=$jobs",
+              "--lto=no",
+              "--assume-yes-for-downloads",
+              "--include-module=geetest_captcha.track_detect.slide",
+              "--include-module=token_store",
+              "--nofollow-import-to=transformers,sentence_transformers,timm,open_clip_torch",
+              "--noinclude-qt-translations",
+              "--python-flag=no_site,no_warnings",
+              "kuro_login_gui.py"
+          )
+          $proc = Start-Process -FilePath "python" -ArgumentList $nuitkaArgs -PassThru -NoNewWindow `
+              -RedirectStandardOutput $log -RedirectStandardError $errLog
+
+          $lastLine = ""
+          $lastBeat = Get-Date
+          while (-not $proc.HasExited) {
+              Start-Sleep -Seconds 5
+              if (Test-Path $log) {
+                  $tail = Get-Content $log -Tail 1 -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($tail -and $tail -ne $lastLine) {
+                      Write-Host ("[{0:hh\:mm\:ss}] {1}" -f $sw.Elapsed, $tail)
+                      $lastLine = $tail
+                      $lastBeat = Get-Date
+                  }
+              }
+              if (((Get-Date) - $lastBeat).TotalSeconds -ge 20) {
+                  Write-Host ("[{0:hh\:mm\:ss}] still compiling... (Nuitka pid {1})" -f $sw.Elapsed, $proc.Id)
+                  $lastBeat = Get-Date
+              }
+          }
+          $proc.WaitForExit()
+          Write-Host "[build] Nuitka process exited with code $($proc.ExitCode)"
+          Write-Host "----- last 40 lines of Nuitka stdout -----"
+          Get-Content $log -Tail 40 -ErrorAction SilentlyContinue
+          if ((Test-Path $errLog) -and (Get-Item $errLog).Length -gt 0) {
+              Write-Host "----- last 40 lines of Nuitka stderr -----"
+              Get-Content $errLog -Tail 40
+          }
+          if ($proc.ExitCode -ne 0) {
+              throw "Nuitka failed with exit code $($proc.ExitCode)"
           }
 
           $seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
@@ -94,14 +138,14 @@ jobs:
       - name: "6/6 Verify, upload artifact and summarize"
         shell: pwsh
         env:
-          VERSION: ${{ steps.pyinstaller.outputs.version }}
-          BUILD_SECONDS: ${{ steps.pyinstaller.outputs.elapsed }}
+          VERSION: ${{ steps.nuitka.outputs.version }}
+          BUILD_SECONDS: ${{ steps.nuitka.outputs.elapsed }}
         run: |
-          $exe = Get-Item "dist/KuroBBSToken.exe" -ErrorAction SilentlyContinue
-          if (-not $exe) { throw "dist/KuroBBSToken.exe not found" }
+          $exe = Get-Item "build/KuroBBSToken.exe" -ErrorAction SilentlyContinue
+          if (-not $exe) { throw "build/KuroBBSToken.exe not found" }
           $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
           $sizeMB = [math]::Round($exe.Length / 1MB, 2)
-          Write-Host "[done] $($exe.FullName) | $sizeMB MB | Build ${BUILD_SECONDS}s"
+          Write-Host "[done] $($exe.FullName) | $sizeMB MB | Nuitka ${BUILD_SECONDS}s"
           Write-Host "[done] SHA256: $sha"
 
           @"
@@ -110,9 +154,10 @@ jobs:
           | Item | Value |
           | ---- | ----- |
           | Version | $env:VERSION |
-          | Build time | $env:BUILD_SECONDS s |
+          | Nuitka build time | $env:BUILD_SECONDS s |
+          | Nuitka parallel jobs | 8 |
+          | LTO | disabled |
           | EXE size | $sizeMB MB |
-          | Builder | PyInstaller |
           | SHA256 | ``$sha`` |
 
           Artifact name: ``KuroBBSToken-windows-x64``
@@ -122,7 +167,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: KuroBBSToken-windows-x64
-          path: dist/KuroBBSToken.exe
+          path: build/KuroBBSToken.exe
           if-no-files-found: error
           retention-days: 30
 
@@ -135,4 +180,4 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-          files: dist/KuroBBSToken.exe
+          files: build/KuroBBSToken.exe

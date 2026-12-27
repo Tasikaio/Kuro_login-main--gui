@@ -6,13 +6,18 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      nuitka_jobs:
+        description: 'Nuitka parallel C compiler jobs'
+        required: false
+        default: '8'
 
 permissions:
   contents: write
 
 env:
   # runner 通常是 4 核；编译单个 C 文件时 I/O 占比不低，适度超额订阅更快。
-  NUITKA_JOBS: '8'
+  NUITKA_JOBS: ${{ github.event.inputs.nuitka_jobs || '8' }}
 
 # 同一分支/PR 来了新提交时，取消上一次还在跑的构建，避免白等旧任务。
 concurrency:
@@ -89,6 +94,7 @@ jobs:
               "--windows-product-version=$VERSION",
               "--jobs=$jobs",
               "--lto=no",
+              "--show-scons",
               "--assume-yes-for-downloads",
               "--include-module=geetest_captcha.track_detect.slide",
               "--include-module=token_store",
@@ -134,12 +140,14 @@ jobs:
           Write-Host "[build] Finished in ${seconds}s"
           "version=$VERSION" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "elapsed=$seconds" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "jobs=$jobs" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: "6/6 Verify, upload artifact and summarize"
         shell: pwsh
         env:
           VERSION: ${{ steps.nuitka.outputs.version }}
           BUILD_SECONDS: ${{ steps.nuitka.outputs.elapsed }}
+          BUILD_JOBS: ${{ steps.nuitka.outputs.jobs }}
         run: |
           $exe = Get-Item "build/KuroBBSToken.exe" -ErrorAction SilentlyContinue
           if (-not $exe) { throw "build/KuroBBSToken.exe not found" }
@@ -155,7 +163,7 @@ jobs:
           | ---- | ----- |
           | Version | $env:VERSION |
           | Nuitka build time | $env:BUILD_SECONDS s |
-          | Nuitka parallel jobs | 8 |
+          | Nuitka parallel jobs | $env:BUILD_JOBS |
           | LTO | disabled |
           | EXE size | $sizeMB MB |
           | SHA256 | ``$sha`` |

@@ -71,7 +71,8 @@ jobs:
             --hidden-import geetest_captcha.track_detect.slide `
             --hidden-import token_store `
             --collect-all ddddocr `
-            --collect-all onnxruntime `
+            --collect-binaries onnxruntime `
+            --collect-data onnxruntime `
             --exclude-module torch `
             --exclude-module transformers `
             --exclude-module sentence_transformers `

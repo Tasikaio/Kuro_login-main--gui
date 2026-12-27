@@ -2,6 +2,18 @@
 
 本项目为 [Kuro-AutoSignin](https://github.com/mxyooR/Kuro-autosignin) 的附属项目，用来获取库街区登录 Token 的功能。
 
+## GUI 一键登录与自动同步
+
+运行 `python kuro_login_gui.py`，输入手机号和短信验证码登录成功后，工具会自动把登录数据写入：
+
+```text
+~/Nutstore/1/config/kuro-tokens/<userId>.json
+```
+
+（Windows 下即 `%USERPROFILE%\Nutstore\1\config\kuro-tokens\<userId>.json`；可用环境变量 `KURO_TOKEN_DIR` 覆盖目录。）坚果云客户端会自动同步该文件，云函数签到前通过 WebDAV 读取。导出文件里的 `deviceCode` 与实际发短信、`sdkLogin` 使用的设备号一致。原来的“保存为JSON”按钮仍保留，作为手动备份。
+
+修改代码后推送到 `main` 或提交 PR，GitHub Actions 会先运行单元测试，再用 Nuitka 编译 Windows 可执行文件并上传为 `KuroBBSToken-windows-x64` 构建产物；推送 `v*` 标签时会同时创建 Release。
+
 ## 验证码类型说明
 
 库街区目前使用两种验证码类型：
@@ -75,4 +87,3 @@ pip install -r requirements_slice.txt
 1. **iOS 用户**：可以下载抓包软件（如 Stream、Reqable 等）进行抓包
 2. **Android 用户**：请自行研究抓包方法
 3. **抓包目标**：获取登录请求中的 `token` 和其他相关信息
-

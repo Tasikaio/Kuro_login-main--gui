@@ -1,11 +1,11 @@
 import json
 import string
-import uuid
 
 import requests
 from loguru import logger
 
 from geetest_captcha.geetest import GeeTest
+from token_store import build_login_meta
 from utils.randomUtils import random_string
 
 
@@ -112,22 +112,18 @@ if __name__ == "__main__":
     logger.info(status["msg"])
     sms_code = input("Enter the SMS code: ")
     login_response = sms.sdk_login(sms_code)
-    logger.debug(f"Login Response ==> \n{login_response}")
+    logger.debug("SDK login request finished")
     token = login_response["token"]
     userId = login_response["userId"]
     login_data = sms.get_login_data(token=token)
-    random_uuid = uuid.uuid4()
-    meta = {
-        "token": token,
-        "userId": userId,
-        "roleId": login_data["roleId"],
-        "roleName": login_data["roleName"],
-        "serverId": login_data["serverId"],
-        "deviceCode": str(random_uuid),
-        "distinctId": str(uuid.uuid4()),
-    }
-    logger.success(f"Get login Info ==> \n{meta}")
+    meta = build_login_meta(
+        token=token,
+        user_id=userId,
+        login_data=login_data,
+        device_code=random_device_id,
+    )
+    logger.success("Login info prepared - UserID: {}", userId)
 
-    with open("login_data.json", "w") as f:
+    with open("login_data.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=4)
     logger.success("The info has written in login_data.json")

@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 # ===== 你的原始代码从这里开始 =====
 import sys
 import json
-import uuid
 import string
 
 
@@ -35,6 +34,7 @@ from PyQt5.QtGui import QFont, QClipboard
 import requests
 
 from geetest_captcha.geetest import GeeTest
+from token_store import build_login_meta, save_login_data
 from utils.randomUtils import random_string
 
 
@@ -72,7 +72,7 @@ class LoginWorker(QThread):
             # Get CAPTCHA security code
             logger.info("Getting CAPTCHA security code...")
             sec_code = GeeTest(ANDROID_CAPTCHA_ID).get_sec_code()
-            logger.info(f"CAPTCHA security code obtained: {sec_code[:20]}...")
+            logger.info("CAPTCHA security code obtained")
             
             random_device_id = random_device()
             logger.info(f"Generated device ID: {random_device_id}")
@@ -87,7 +87,7 @@ class LoginWorker(QThread):
             # Send SMS code
             logger.info("Sending SMS code...")
             sms_status = self.sms_instance.send_sms_code()
-            logger.info(f"SMS response: {sms_status}")
+            logger.info("SMS request finished: code=%s", sms_status.get("code"))
             
             if sms_status.get("code") != 200:
                 error_msg = sms_status.get("msg", "Unknown error")
@@ -108,12 +108,12 @@ class LoginWorker(QThread):
         try:
             self.progress_updated.emit("正在验证登录...")
             self.status_updated.emit("正在处理登录请求...")
-            logger.info(f"Completing login with SMS code: {sms_code}")
+            logger.info("Completing login with SMS code")
             
             # SDK login
             logger.info("Calling SDK login...")
             login_response = self.sms_instance.sdk_login(sms_code)
-            logger.info(f"SDK login response: {login_response}")
+            logger.info("SDK login request finished")
             
             # Check if login was successful - either by code field or by presence of token
             if login_response.get("code") is not None and login_response.get("code") != 200:
@@ -129,7 +129,7 @@ class LoginWorker(QThread):
                 
             token = login_response.get("token")
             user_id = login_response.get("userId")
-            logger.info(f"Login successful - Token: {token[:20]}..., UserID: {user_id}")
+            logger.info("Login successful - UserID: %s", user_id)
             
             self.progress_updated.emit("登录成功，正在获取用户信息...")
             self.status_updated.emit("正在获取角色数据...")
@@ -137,21 +137,17 @@ class LoginWorker(QThread):
             # Get login data
             logger.info("Getting login data...")
             login_data = self.sms_instance.get_login_data(token)
-            logger.info(f"Login data received: {login_data}")
-            
-            # Create final metadata
-            random_uuid = uuid.uuid4()
-            meta = {
-                "token": token,
-                "userId": user_id,
-                "roleId": login_data.get("roleId"),
-                "roleName": login_data.get("roleName"),
-                "serverId": login_data.get("serverId"),
-                "deviceCode": str(random_uuid),
-                "distinctId": str(uuid.uuid4()),
-            }
-            
-            logger.info(f"Final metadata created: {meta}")
+            logger.info("Login data received")
+
+            # deviceCode 必须是实际用于发短信和 sdkLogin 的设备号。
+            meta = build_login_meta(
+                token=token,
+                user_id=user_id,
+                login_data=login_data,
+                device_code=self.sms_instance.device_id,
+            )
+
+            logger.info("Final metadata created - UserID: %s", user_id)
             self.progress_updated.emit("用户信息获取成功！")
             self.login_completed.emit(meta)
             
@@ -418,23 +414,39 @@ class KuroLoginGUI(QMainWindow):
         
     def on_login_success(self, login_data: dict):
         self.progress_label.setText("登录成功！")
-        self.status_label.setText("登录完成，数据已准备就绪")
-        
+
         # Store login data for later use
         self.current_login_data = login_data
-        
+
         # Display result
         result_text = json.dumps(login_data, ensure_ascii=False, indent=2)
         self.result_text.setText(result_text)
-        
-        # Enable action buttons
+
+        # Enable action buttons first: even if auto-save fails, the user can
+        # still copy the token or save the JSON manually.
         self.copy_token_btn.setEnabled(True)
         self.save_json_btn.setEnabled(True)
-        
-        # Update status - no longer auto-save
-        self.status_label.setText("登录成功！您可以复制Token或手动保存数据")
-        QMessageBox.information(self, "成功", "登录成功！")
-            
+
+        try:
+            saved_path = save_login_data(login_data)
+            logger.info("Login data saved to: %s", saved_path)
+            self.status_label.setText(f"登录成功，已保存到 {saved_path}")
+            QMessageBox.information(
+                self, "成功", f"登录成功！\n已自动保存到：\n{saved_path}"
+            )
+        except Exception as e:
+            logger.error("自动保存登录数据失败: %s", e)
+            self.status_label.setText(
+                f"登录成功，但自动保存失败：{e}。可点击“保存为JSON”手动保存"
+            )
+            QMessageBox.warning(
+                self,
+                "自动保存失败",
+                "登录成功，但自动保存失败：\n"
+                f"{e}\n\n请检查坚果云同步目录是否可写，"
+                "或点击“保存为JSON”手动保存。",
+            )
+
         # Reset UI (but keep action buttons enabled)
         self.send_sms_btn.setEnabled(True)
         self.phone_input.setEnabled(True)
